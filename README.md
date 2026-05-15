@@ -2,7 +2,7 @@
 
 > Fast-switch between ChatGPT Business seats for the Codex CLI and desktop app.
 
-A ~5-second swap between accounts when one hits its 5-hour message limit, instead of the usual 2-minute manual sign-out / sign-in / 2FA / approve dance.
+**macOS only at the moment.** A ~5-second swap between accounts when one hits its 5-hour message limit, instead of the usual 2-minute manual sign-out / sign-in / 2FA / approve dance.
 
 ## ⚠️ Disclaimer
 
@@ -161,7 +161,19 @@ If you want to understand why this design is what it is — see [the long versio
 
 ## Contributing
 
-Issues and PRs welcome. The whole thing is one Python file plus a bash shim, so it's easy to dive into. If you port it to Linux/Windows or to Firefox containers, open a PR.
+Issues and PRs welcome. The whole thing is one Python file plus a bash shim, so it's easy to dive into.
+
+### Porting to Linux or Windows
+
+The bits that hard-code macOS, with where to look:
+
+- `open_url_in_chrome_profile()` in `bin/codex-seat` — uses `open -na "Google Chrome" --args`. Linux: `google-chrome --profile-directory=...`. Windows: `chrome.exe --profile-directory=...`.
+- `list_chrome_profiles()` in `bin/codex-seat` — uses `~/Library/Application Support/Google/Chrome/`. Linux: `~/.config/google-chrome/`. Windows: `%LOCALAPPDATA%\Google\Chrome\User Data\`.
+- `is_codex_app_running()` / `quit_codex_app()` / `launch_codex_app()` — uses `osascript` and `open -a`. Linux: `pgrep` + `pkill` + the desktop app binary. Windows: PowerShell `Get-Process` / `Stop-Process` / `Start-Process`.
+- `CODEX_APP_PATH` and the default `SEATSWITCH_REAL_CODEX` — platform-dependent paths.
+- `launchd/` and `scripts/install-launchd.sh` — replace with a systemd user unit on Linux or a Task Scheduler XML on Windows.
+
+The CLI swap half is fairly tight — the porting work is mostly the desktop-app half and the background scheduler. Firefox container support would replace the Chrome profile mechanism with `ext+container:` URLs.
 
 ## License
 
