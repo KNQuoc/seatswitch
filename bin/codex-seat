@@ -201,11 +201,15 @@ def fast_login(target_seat, profile_dir, url_timeout=15, login_timeout=90):
         log_fh.close()
 
 
-def pick_next(state):
+def pick_next(state, exclude_current=False):
     avail = available_seats(state)
     if not avail:
         return None
     current = state.get("currentSeat")
+    if exclude_current and current in avail:
+        avail.remove(current)
+    if not avail:
+        return None
     if current in avail:
         return current
     if current and current in SEAT_NAMES:
@@ -360,6 +364,15 @@ def _cool_current(state, current):
     print(f"[seatswitch] marked {current} exhausted; resets {fmt_local(reset)}", file=sys.stderr)
 
 
+def _cool_after_success(seat):
+    if not seat or seat not in SEAT_NAMES:
+        return
+    with locked():
+        state = load_state()
+        _cool_current(state, seat)
+        save_state(state)
+
+
 def cmd_switch(args):
     """Switch to a specific seat (no cooldown applied to previous)."""
     target = args.seat
@@ -375,10 +388,7 @@ def cmd_next(args):
     with locked():
         state = load_state()
         current = state.get("currentSeat")
-        if current:
-            _cool_current(state, current)
-            save_state(state)
-        target = pick_next(state)
+        target = pick_next(state, exclude_current=True)
         if target is None:
             cds = [parse_iso(s["cooldownUntil"]) for s in state["seats"].values() if s.get("cooldownUntil")]
             cds = [c for c in cds if c]
@@ -386,10 +396,9 @@ def cmd_next(args):
             if cds:
                 msg += f"; earliest reset {fmt_local(min(cds))}"
             sys.exit(msg)
-        if target == current:
-            sys.exit(f"[seatswitch] only {target} is eligible and it's already current — nothing to switch to")
 
     _switch_to_seat(target)
+    _cool_after_success(current)
     os.execv(REAL_CODEX, [REAL_CODEX, *args.codex_args])
 
 
@@ -483,10 +492,7 @@ def cmd_app_next(args):
     with locked():
         state = load_state()
         current = state.get("currentSeat")
-        if current:
-            _cool_current(state, current)
-            save_state(state)
-        target = pick_next(state)
+        target = pick_next(state, exclude_current=True)
         if target is None:
             cds = [parse_iso(s["cooldownUntil"]) for s in state["seats"].values() if s.get("cooldownUntil")]
             cds = [c for c in cds if c]
@@ -494,10 +500,9 @@ def cmd_app_next(args):
             if cds:
                 msg += f"; earliest reset {fmt_local(min(cds))}"
             sys.exit(msg)
-        if target == current:
-            sys.exit(f"[seatswitch] only {target} is eligible and it's already current")
 
     _switch_to_seat(target)
+    _cool_after_success(current)
     if was_running:
         launch_codex_app()
         print(f"[seatswitch] relaunched Codex.app on {target}", file=sys.stderr)
