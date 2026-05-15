@@ -1,0 +1,29 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon
+._*
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Claude Code session state (do not commit)
+.claude/
+
+# Generated launchd plist with absolute paths
+launchd/com.seatswitch.clean-cooldowns.plist
+
+# Local state during development
+*.log

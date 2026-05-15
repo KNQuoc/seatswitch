@@ -1,0 +1,556 @@
+#!/usr/bin/env python3
+"""seatswitch - rotate ChatGPT Business seats for Codex CLI.
+
+State lives in ~/.codex-seats/ as a JSON file plus one auth.json snapshot per
+seat. The `codex` wrapper invokes `codex-seat run ...`, which swaps the live
+~/.codex/auth.json to the next available seat and replaces the current process
+with the real codex binary.
+"""
+
+import argparse
+import base64
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+SEATS_DIR = Path.home() / ".codex-seats"
+CODEX_DIR = Path.home() / ".codex"
+CODEX_AUTH = CODEX_DIR / "auth.json"
+STATE_FILE = SEATS_DIR / "state.json"
+LOCK_FILE = SEATS_DIR / ".lock"
+LOGIN_LOG = SEATS_DIR / ".last-login.log"
+REAL_CODEX = os.environ.get("SEATSWITCH_REAL_CODEX", "/opt/homebrew/bin/codex")
+BROWSER_APP = os.environ.get("SEATSWITCH_BROWSER", "Google Chrome")
+CHROME_USER_DATA = Path.home() / "Library/Application Support/Google/Chrome"
+COOLDOWN_HOURS = 5
+NUM_SEATS = 6
+SEAT_NAMES = [f"seat{i}" for i in range(1, NUM_SEATS + 1)]
+OAUTH_URL_RE = re.compile(r"https://auth\.openai\.com/oauth/authorize\?\S+")
+
+
+def now_utc():
+    return datetime.now(timezone.utc)
+
+
+def parse_iso(s):
+    return datetime.fromisoformat(s) if s else None
+
+
+@contextmanager
+def locked():
+    SEATS_DIR.mkdir(parents=True, exist_ok=True)
+    LOCK_FILE.touch(exist_ok=True)
+    with open(LOCK_FILE, "r") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def default_state():
+    return {
+        "currentSeat": None,
+        "lastAuthMtime": 0,
+        "seats": {
+            s: {"cooldownUntil": None, "lastUsed": None, "browserProfile": None}
+            for s in SEAT_NAMES
+        },
+    }
+
+
+def load_state():
+    if not STATE_FILE.exists():
+        return default_state()
+    state = json.loads(STATE_FILE.read_text())
+    # Backfill new field for existing state files.
+    for s in SEAT_NAMES:
+        state.setdefault("seats", {}).setdefault(s, {"cooldownUntil": None, "lastUsed": None})
+        state["seats"][s].setdefault("browserProfile", None)
+    return state
+
+
+def save_state(state):
+    STATE_FILE.write_text(json.dumps(state, indent=2) + "\n")
+
+
+def preserve_current_auth(state):
+    """If codex refreshed its access token, mirror it back to the current seat's snapshot."""
+    current = state.get("currentSeat")
+    if not current or not CODEX_AUTH.exists():
+        return
+    seat_auth = SEATS_DIR / current / "auth.json"
+    if not seat_auth.exists():
+        return
+    live_mtime = CODEX_AUTH.stat().st_mtime
+    if live_mtime > state.get("lastAuthMtime", 0):
+        shutil.copy2(CODEX_AUTH, seat_auth)
+
+
+def seat_has_snapshot(seat):
+    return (SEATS_DIR / seat / "auth.json").exists()
+
+
+def seat_email(seat):
+    """Decode the id_token from the seat's snapshot to recover the account email."""
+    auth_file = SEATS_DIR / seat / "auth.json"
+    if not auth_file.exists():
+        return None
+    try:
+        data = json.loads(auth_file.read_text())
+        id_token = data.get("tokens", {}).get("id_token")
+        if not id_token:
+            return None
+        payload = id_token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(payload))
+        return claims.get("email") or claims.get("preferred_username")
+    except Exception:
+        return None
+
+
+def seat_profile(state, seat):
+    return state["seats"].get(seat, {}).get("browserProfile")
+
+
+def available_seats(state):
+    """Seats that are not cooling and have a browser profile assigned (required for fast-switch)."""
+    now = now_utc()
+    out = []
+    for seat in SEAT_NAMES:
+        info = state["seats"].get(seat, {})
+        cd = parse_iso(info.get("cooldownUntil"))
+        if (cd is None or cd <= now) and seat_profile(state, seat):
+            out.append(seat)
+    return out
+
+
+def list_chrome_profiles():
+    """Return all Chrome profile directory names (Default, Profile 1, Profile 2, ...) sorted."""
+    if not CHROME_USER_DATA.is_dir():
+        return []
+    out = []
+    for child in CHROME_USER_DATA.iterdir():
+        if not child.is_dir():
+            continue
+        if child.name == "Default" or child.name.startswith("Profile "):
+            out.append(child.name)
+    return sorted(out, key=lambda n: (n != "Default", n))
+
+
+def open_url_in_chrome_profile(url, profile_dir):
+    """Open `url` in Chrome using the given profile directory name (e.g. 'Profile 3')."""
+    subprocess.check_call([
+        "open", "-na", BROWSER_APP, "--args",
+        f"--profile-directory={profile_dir}", url,
+    ])
+
+
+def fast_login(target_seat, profile_dir, url_timeout=15, login_timeout=90):
+    """Run `codex login`, route its OAuth URL to a specific Chrome profile, wait for completion."""
+    SEATS_DIR.mkdir(parents=True, exist_ok=True)
+    log_fh = open(LOGIN_LOG, "w")
+    try:
+        proc = subprocess.Popen(
+            [REAL_CODEX, "login"],
+            stdout=log_fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+        )
+        url = None
+        deadline = time.monotonic() + url_timeout
+        while time.monotonic() < deadline:
+            try:
+                content = LOGIN_LOG.read_text()
+            except FileNotFoundError:
+                content = ""
+            m = OAUTH_URL_RE.search(content)
+            if m:
+                url = m.group(0)
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.15)
+        if not url:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            sys.exit(f"[seatswitch] didn't see an OAuth URL from `codex login` within {url_timeout}s; check {LOGIN_LOG}")
+        print(f"[seatswitch] routing OAuth to Chrome profile '{profile_dir}' ({target_seat})", file=sys.stderr)
+        open_url_in_chrome_profile(url, profile_dir)
+        try:
+            rc = proc.wait(timeout=login_timeout)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            sys.exit(f"[seatswitch] codex login didn't complete in {login_timeout}s. Check that chatgpt.com is signed in for Chrome profile '{profile_dir}', then retry.")
+        if rc != 0:
+            sys.exit(f"[seatswitch] codex login exited {rc}; see {LOGIN_LOG}")
+    finally:
+        log_fh.close()
+
+
+def pick_next(state):
+    avail = available_seats(state)
+    if not avail:
+        return None
+    current = state.get("currentSeat")
+    if current in avail:
+        return current
+    if current and current in SEAT_NAMES:
+        idx = SEAT_NAMES.index(current)
+        order = SEAT_NAMES[idx + 1:] + SEAT_NAMES[:idx + 1]
+    else:
+        order = SEAT_NAMES
+    for s in order:
+        if s in avail:
+            return s
+    return None
+
+
+def swap_to(state, seat):
+    seat_auth = SEATS_DIR / seat / "auth.json"
+    if not seat_auth.exists():
+        sys.exit(f"seat {seat} has no auth snapshot - run: codex-seat login {seat}")
+    CODEX_DIR.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(seat_auth, CODEX_AUTH)
+    state["currentSeat"] = seat
+    state["lastAuthMtime"] = CODEX_AUTH.stat().st_mtime
+    state["seats"][seat]["lastUsed"] = now_utc().isoformat()
+
+
+def fmt_local(dt):
+    return dt.astimezone().strftime("%H:%M:%S")
+
+
+def cmd_init(args):
+    with locked():
+        SEATS_DIR.mkdir(parents=True, exist_ok=True)
+        for s in SEAT_NAMES:
+            (SEATS_DIR / s).mkdir(exist_ok=True)
+        if not STATE_FILE.exists():
+            save_state(default_state())
+    print(f"initialized {SEATS_DIR}")
+    print("next: in Chrome, create 6 profiles each signed in to chatgpt.com with one account,")
+    print("then map them with `codex-seat assign seat1 \"Profile 1\"` etc.")
+    print("see available Chrome profiles with: codex-seat list-profiles")
+
+
+def cmd_login(args):
+    seat = args.seat
+    if seat not in SEAT_NAMES:
+        sys.exit(f"unknown seat: {seat} (expected one of {', '.join(SEAT_NAMES)})")
+    print(f"running `{REAL_CODEX} login` for {seat} - sign in with the {seat} ChatGPT account")
+    rc = subprocess.call([REAL_CODEX, "login"])
+    if rc != 0:
+        sys.exit(rc)
+    if not CODEX_AUTH.exists():
+        sys.exit(f"login completed but {CODEX_AUTH} does not exist")
+    with locked():
+        seat_dir = SEATS_DIR / seat
+        seat_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(CODEX_AUTH, seat_dir / "auth.json")
+        state = load_state()
+        state["currentSeat"] = seat
+        state["lastAuthMtime"] = CODEX_AUTH.stat().st_mtime
+        save_state(state)
+    print(f"saved {seat} auth -> {seat_dir / 'auth.json'}")
+
+
+def cmd_status(args):
+    state = load_state()
+    now = now_utc()
+    print(f"current seat: {state.get('currentSeat') or '-'}")
+    print()
+    print(f"{'seat':<8} {'state':<10} {'profile':<14} {'email':<32} detail")
+    for seat in SEAT_NAMES:
+        info = state["seats"].get(seat, {})
+        cd = parse_iso(info.get("cooldownUntil"))
+        email = seat_email(seat) or "-"
+        profile = seat_profile(state, seat) or "-"
+        if not seat_profile(state, seat):
+            st, tail = "unassigned", f"run: codex-seat assign {seat} 'Profile N'"
+        elif cd and cd > now:
+            mins = int((cd - now).total_seconds() // 60)
+            st, tail = "cooling", f"resets {fmt_local(cd)} (in {mins}m)"
+        else:
+            last = info.get("lastUsed")
+            tail = f"last used {fmt_local(parse_iso(last))}" if last else "never used"
+            st = "ready"
+        print(f"{seat:<8} {st:<10} {profile:<14} {email:<32} {tail}")
+
+
+def cmd_exhausted(args):
+    with locked():
+        state = load_state()
+        seat = args.seat or state.get("currentSeat")
+        if not seat:
+            sys.exit("no seat given and no currentSeat recorded")
+        if seat not in SEAT_NAMES:
+            sys.exit(f"unknown seat: {seat}")
+        reset = parse_iso(args.at) if args.at else now_utc() + timedelta(hours=COOLDOWN_HOURS)
+        if reset.tzinfo is None:
+            reset = reset.replace(tzinfo=timezone.utc)
+        state["seats"][seat]["cooldownUntil"] = reset.isoformat()
+        preserve_current_auth(state)
+        save_state(state)
+    print(f"marked {seat} exhausted; resets at {reset.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}")
+
+
+def cmd_clean_cooldowns(args):
+    with locked():
+        state = load_state()
+        now = now_utc()
+        cleared = []
+        for seat, info in state["seats"].items():
+            cd = parse_iso(info.get("cooldownUntil"))
+            if cd and cd <= now:
+                info["cooldownUntil"] = None
+                cleared.append(seat)
+        if cleared:
+            save_state(state)
+    if args.verbose:
+        print(f"{now_utc().isoformat()} cleared cooldowns: {cleared or 'none'}")
+
+
+def cmd_run(args):
+    """Just exec the real codex against whatever auth.json is live. No swap."""
+    os.execv(REAL_CODEX, [REAL_CODEX, *args.codex_args])
+
+
+def _switch_to_seat(target):
+    """Fast-login flow: codex login, route OAuth URL to seat's Chrome profile, update state."""
+    with locked():
+        state = load_state()
+        profile = seat_profile(state, target)
+        if not profile:
+            sys.exit(f"[seatswitch] {target} has no browser profile assigned. Run: codex-seat assign {target} 'Profile N'")
+
+    fast_login(target, profile)
+
+    if not CODEX_AUTH.exists():
+        sys.exit(f"[seatswitch] codex login completed but {CODEX_AUTH} does not exist")
+    with locked():
+        state = load_state()
+        seat_dir = SEATS_DIR / target
+        seat_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(CODEX_AUTH, seat_dir / "auth.json")
+        state["currentSeat"] = target
+        state["lastAuthMtime"] = CODEX_AUTH.stat().st_mtime
+        state["seats"][target]["lastUsed"] = now_utc().isoformat()
+        state["seats"][target]["cooldownUntil"] = None
+        save_state(state)
+    print(f"[seatswitch] now signed in as {target}", file=sys.stderr)
+
+
+def _cool_current(state, current):
+    reset = now_utc() + timedelta(hours=COOLDOWN_HOURS)
+    state["seats"][current]["cooldownUntil"] = reset.isoformat()
+    print(f"[seatswitch] marked {current} exhausted; resets {fmt_local(reset)}", file=sys.stderr)
+
+
+def cmd_switch(args):
+    """Switch to a specific seat (no cooldown applied to previous)."""
+    target = args.seat
+    if target not in SEAT_NAMES:
+        sys.exit(f"unknown seat: {target}")
+    _switch_to_seat(target)
+    if args.codex_args:
+        os.execv(REAL_CODEX, [REAL_CODEX, *args.codex_args])
+
+
+def cmd_next(args):
+    """Mark current seat as cooling, fast-switch to next eligible seat, then exec codex."""
+    with locked():
+        state = load_state()
+        current = state.get("currentSeat")
+        if current:
+            _cool_current(state, current)
+            save_state(state)
+        target = pick_next(state)
+        if target is None:
+            cds = [parse_iso(s["cooldownUntil"]) for s in state["seats"].values() if s.get("cooldownUntil")]
+            cds = [c for c in cds if c]
+            msg = "[seatswitch] no eligible seats"
+            if cds:
+                msg += f"; earliest reset {fmt_local(min(cds))}"
+            sys.exit(msg)
+        if target == current:
+            sys.exit(f"[seatswitch] only {target} is eligible and it's already current — nothing to switch to")
+
+    _switch_to_seat(target)
+    os.execv(REAL_CODEX, [REAL_CODEX, *args.codex_args])
+
+
+def cmd_assign(args):
+    seat = args.seat
+    if seat not in SEAT_NAMES:
+        sys.exit(f"unknown seat: {seat}")
+    profile = args.profile
+    avail = list_chrome_profiles()
+    if avail and profile not in avail:
+        sys.exit(f"Chrome profile '{profile}' not found.\nAvailable: {', '.join(avail)}")
+    with locked():
+        state = load_state()
+        state["seats"][seat]["browserProfile"] = profile
+        save_state(state)
+    print(f"assigned {seat} -> Chrome profile '{profile}'")
+
+
+def cmd_list_profiles(args):
+    profiles = list_chrome_profiles()
+    if not profiles:
+        sys.exit(f"no Chrome profiles found under {CHROME_USER_DATA}")
+    print("Chrome profiles on this machine:")
+    for p in profiles:
+        print(f"  {p}")
+    print()
+    print("To create more: open Chrome -> profile menu -> Add profile.")
+    print("Then sign each profile into chatgpt.com with one of your seat accounts.")
+
+
+CODEX_APP_PATH = "/Applications/Codex.app"
+
+
+def is_codex_app_running():
+    """True if Codex.app is currently running."""
+    out = subprocess.run(
+        ["osascript", "-e", 'tell application "System Events" to (name of processes) contains "Codex"'],
+        capture_output=True, text=True,
+    )
+    return out.stdout.strip() == "true"
+
+
+def quit_codex_app(timeout=10):
+    """Politely ask Codex.app to quit. Waits up to `timeout` seconds for it to exit."""
+    if not is_codex_app_running():
+        return
+    subprocess.run(["osascript", "-e", 'tell application "Codex" to quit'], capture_output=True)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not is_codex_app_running():
+            return
+        time.sleep(0.2)
+    print("[seatswitch] Codex.app didn't quit within timeout; continuing anyway", file=sys.stderr)
+
+
+def launch_codex_app():
+    """Launch Codex.app (uses whatever auth is in ~/.codex/auth.json)."""
+    if not Path(CODEX_APP_PATH).is_dir():
+        sys.exit(f"Codex.app not found at {CODEX_APP_PATH} — install with `codex app`")
+    subprocess.Popen(
+        ["open", "-a", "Codex"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def cmd_app(args):
+    """Launch Codex.app against the currently-authed seat in ~/.codex/auth.json.
+
+    Note: Codex.app shares ~/.codex/auth.json with the CLI, so whichever seat is currently
+    signed in there is what the app will use. To switch which seat the app is using, run
+    `codex-seat app-next` (quit + switch + relaunch).
+    """
+    launch_codex_app()
+    state = load_state()
+    current = state.get("currentSeat") or "(unknown — auth.json wasn't issued by seatswitch)"
+    print(f"[seatswitch] launched Codex.app (current seat: {current})", file=sys.stderr)
+
+
+def cmd_app_quit(args):
+    quit_codex_app()
+    print("[seatswitch] Codex.app quit", file=sys.stderr)
+
+
+def cmd_app_next(args):
+    """Quit Codex.app, fast-switch to next eligible seat, relaunch the app."""
+    was_running = is_codex_app_running()
+    if was_running:
+        print("[seatswitch] quitting Codex.app...", file=sys.stderr)
+        quit_codex_app()
+    with locked():
+        state = load_state()
+        current = state.get("currentSeat")
+        if current:
+            _cool_current(state, current)
+            save_state(state)
+        target = pick_next(state)
+        if target is None:
+            cds = [parse_iso(s["cooldownUntil"]) for s in state["seats"].values() if s.get("cooldownUntil")]
+            cds = [c for c in cds if c]
+            msg = "[seatswitch] no eligible seats"
+            if cds:
+                msg += f"; earliest reset {fmt_local(min(cds))}"
+            sys.exit(msg)
+        if target == current:
+            sys.exit(f"[seatswitch] only {target} is eligible and it's already current")
+
+    _switch_to_seat(target)
+    if was_running:
+        launch_codex_app()
+        print(f"[seatswitch] relaunched Codex.app on {target}", file=sys.stderr)
+    else:
+        print(f"[seatswitch] {target} ready; app wasn't running so didn't relaunch", file=sys.stderr)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="codex-seat", description="rotate ChatGPT seats for codex CLI")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("init", help="create seat dirs and empty state")
+    pl = sub.add_parser("login", help="manual one-off `codex login` and snapshot auth into a seat")
+    pl.add_argument("seat", help=f"one of {', '.join(SEAT_NAMES)}")
+    sub.add_parser("status", help="show current seat, cooldowns, and profile assignments")
+    pe = sub.add_parser("exhausted", help="mark a seat exhausted (default: current)")
+    pe.add_argument("seat", nargs="?", help="seat to mark; defaults to currentSeat")
+    pe.add_argument("--at", help="ISO timestamp when the seat resets (default: now + 5h)")
+    pc = sub.add_parser("clean-cooldowns", help="clear expired cooldowns (called by launchd)")
+    pc.add_argument("--verbose", action="store_true")
+    pn = sub.add_parser("next", help="cool current seat, fast-switch to next eligible, launch codex")
+    pn.add_argument("codex_args", nargs=argparse.REMAINDER)
+    psw = sub.add_parser("switch", help="fast-switch to a specific seat (no cooldown applied)")
+    psw.add_argument("seat", help=f"one of {', '.join(SEAT_NAMES)}")
+    psw.add_argument("codex_args", nargs=argparse.REMAINDER)
+    pa = sub.add_parser("assign", help="map a seat to a Chrome profile directory name")
+    pa.add_argument("seat", help=f"one of {', '.join(SEAT_NAMES)}")
+    pa.add_argument("profile", help="Chrome profile directory name (e.g. 'Profile 1', 'Default')")
+    sub.add_parser("list-profiles", help="list Chrome profiles available on this machine")
+    sub.add_parser("app", help="launch Codex.app against the current seat (shares ~/.codex/auth.json with CLI)")
+    sub.add_parser("app-quit", help="quit Codex.app politely via AppleScript")
+    sub.add_parser("app-next", help="quit Codex.app, fast-switch to next seat, relaunch app")
+    px = sub.add_parser("run", help="exec real codex against the live auth (used by the `codex` shim)")
+    px.add_argument("codex_args", nargs=argparse.REMAINDER)
+
+    args = p.parse_args()
+    cmds = {
+        "init": cmd_init,
+        "login": cmd_login,
+        "status": cmd_status,
+        "exhausted": cmd_exhausted,
+        "clean-cooldowns": cmd_clean_cooldowns,
+        "next": cmd_next,
+        "switch": cmd_switch,
+        "assign": cmd_assign,
+        "list-profiles": cmd_list_profiles,
+        "app": cmd_app,
+        "app-quit": cmd_app_quit,
+        "app-next": cmd_app_next,
+        "run": cmd_run,
+    }
+    cmds[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

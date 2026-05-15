@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# `codex` shim: rotates seats via codex-seat, then replaces this shell with the real codex.
+# Put this script's directory on PATH ahead of /opt/homebrew/bin.
+set -e
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec "$DIR/codex-seat" run "$@"
