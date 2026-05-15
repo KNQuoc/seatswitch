@@ -119,7 +119,7 @@ codex-seat app-next            # ~8s including app relaunch
 | `codex-seat list-profiles`       | list Chrome profile directory names                                   |
 | `codex-seat assign seatN PROFILE`| map a seat to a Chrome profile directory name                         |
 | `codex-seat status`              | current seat, profiles, cooldowns, decoded emails                     |
-| `codex-seat switch seatN`        | fast-switch to a specific seat (no cooldown on the previous)          |
+| `codex-seat switch seatN`        | fast-switch to a specific seat; relaunches Codex.app if running       |
 | `codex-seat next [args...]`      | cool current, fast-switch to next eligible, launch codex              |
 | `codex-seat exhausted [seat]`    | mark a seat exhausted manually (default: current, 5h cooldown)        |
 | `codex-seat clean-cooldowns`     | clear expired cooldowns (launchd calls this every minute)             |
