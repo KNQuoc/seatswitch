@@ -34,6 +34,8 @@ COOLDOWN_HOURS = 5
 NUM_SEATS = 6
 SEAT_NAMES = [f"seat{i}" for i in range(1, NUM_SEATS + 1)]
 OAUTH_URL_RE = re.compile(r"https://auth\.openai\.com/oauth/authorize\?\S+")
+DIR_MODE = 0o700
+FILE_MODE = 0o600
 
 
 def now_utc():
@@ -44,10 +46,36 @@ def parse_iso(s):
     return datetime.fromisoformat(s) if s else None
 
 
+def secure_dir(path):
+    path.mkdir(parents=True, exist_ok=True)
+    os.chmod(path, DIR_MODE)
+
+
+def secure_file(path):
+    if path.exists():
+        os.chmod(path, FILE_MODE)
+
+
+def write_private_text(path, text):
+    secure_dir(path.parent)
+    secure_file(path)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, FILE_MODE)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    secure_file(path)
+
+
+def copy_private(src, dest):
+    secure_dir(dest.parent)
+    shutil.copy2(src, dest)
+    secure_file(dest)
+
+
 @contextmanager
 def locked():
-    SEATS_DIR.mkdir(parents=True, exist_ok=True)
+    secure_dir(SEATS_DIR)
     LOCK_FILE.touch(exist_ok=True)
+    secure_file(LOCK_FILE)
     with open(LOCK_FILE, "r") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         try:
@@ -79,7 +107,7 @@ def load_state():
 
 
 def save_state(state):
-    STATE_FILE.write_text(json.dumps(state, indent=2) + "\n")
+    write_private_text(STATE_FILE, json.dumps(state, indent=2) + "\n")
 
 
 def preserve_current_auth(state):
@@ -92,7 +120,7 @@ def preserve_current_auth(state):
         return
     live_mtime = CODEX_AUTH.stat().st_mtime
     if live_mtime > state.get("lastAuthMtime", 0):
-        shutil.copy2(CODEX_AUTH, seat_auth)
+        copy_private(CODEX_AUTH, seat_auth)
 
 
 def seat_has_snapshot(seat):
@@ -156,8 +184,10 @@ def open_url_in_chrome_profile(url, profile_dir):
 
 def fast_login(target_seat, profile_dir, url_timeout=15, login_timeout=90):
     """Run `codex login`, route its OAuth URL to a specific Chrome profile, wait for completion."""
-    SEATS_DIR.mkdir(parents=True, exist_ok=True)
-    log_fh = open(LOGIN_LOG, "w")
+    secure_dir(SEATS_DIR)
+    secure_file(LOGIN_LOG)
+    log_fd = os.open(LOGIN_LOG, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, FILE_MODE)
+    log_fh = os.fdopen(log_fd, "w")
     try:
         proc = subprocess.Popen(
             [REAL_CODEX, "login"],
@@ -229,6 +259,7 @@ def swap_to(state, seat):
         sys.exit(f"seat {seat} has no auth snapshot - run: codex-seat login {seat}")
     CODEX_DIR.mkdir(parents=True, exist_ok=True)
     shutil.copy2(seat_auth, CODEX_AUTH)
+    secure_file(CODEX_AUTH)
     state["currentSeat"] = seat
     state["lastAuthMtime"] = CODEX_AUTH.stat().st_mtime
     state["seats"][seat]["lastUsed"] = now_utc().isoformat()
@@ -240,9 +271,9 @@ def fmt_local(dt):
 
 def cmd_init(args):
     with locked():
-        SEATS_DIR.mkdir(parents=True, exist_ok=True)
+        secure_dir(SEATS_DIR)
         for s in SEAT_NAMES:
-            (SEATS_DIR / s).mkdir(exist_ok=True)
+            secure_dir(SEATS_DIR / s)
         if not STATE_FILE.exists():
             save_state(default_state())
     print(f"initialized {SEATS_DIR}")
@@ -263,8 +294,8 @@ def cmd_login(args):
         sys.exit(f"login completed but {CODEX_AUTH} does not exist")
     with locked():
         seat_dir = SEATS_DIR / seat
-        seat_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(CODEX_AUTH, seat_dir / "auth.json")
+        secure_dir(seat_dir)
+        copy_private(CODEX_AUTH, seat_dir / "auth.json")
         state = load_state()
         state["currentSeat"] = seat
         state["lastAuthMtime"] = CODEX_AUTH.stat().st_mtime
@@ -348,8 +379,8 @@ def _switch_to_seat(target):
     with locked():
         state = load_state()
         seat_dir = SEATS_DIR / target
-        seat_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(CODEX_AUTH, seat_dir / "auth.json")
+        secure_dir(seat_dir)
+        copy_private(CODEX_AUTH, seat_dir / "auth.json")
         state["currentSeat"] = target
         state["lastAuthMtime"] = CODEX_AUTH.stat().st_mtime
         state["seats"][target]["lastUsed"] = now_utc().isoformat()
